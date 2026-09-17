@@ -35,5 +35,7 @@ def determine_participant_id(df: Optional[pd.DataFrame]=None, data_path: Optiona
         return str(df['participant'].iloc[0].item())
     elif 'Participant' in df.columns:
         return str(df['Participant'].iloc[0].item())
+    elif 'alias' in df.columns:
+        return str(df['alias'].iloc[0])     #.item()
     else:
         raise ValueError('No participant column found in the data.')
