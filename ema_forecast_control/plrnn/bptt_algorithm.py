@@ -35,10 +35,17 @@ class BPTT:
         
         # others
         self.n_epochs = args['n_epochs']
-        self.batch_size = args['batch_size']
+        # with fewer training sequences than batch_size, use all sequences as one (smaller) batch,
+        # as the dataloader does; otherwise batches_per_epoch would be 0 and nothing is trained
+        n_sequences = len(self.dataset)
+        self.batch_size = min(args['batch_size'], n_sequences)
+        available_batches = n_sequences // self.batch_size if self.batch_size > 0 else 0
         self.batches_per_epoch = args['batches_per_epoch']
-        if self.batches_per_epoch == 0:
-            self.batches_per_epoch = len(self.dataset) // self.batch_size
+        if self.batches_per_epoch == 0 or self.batches_per_epoch > available_batches:
+            self.batches_per_epoch = available_batches
+        if self.batch_size < args['batch_size']:
+            log.warning('Only %i training sequences available; batch size reduced from %i to %i.',
+                        n_sequences, args['batch_size'], self.batch_size)
         self.learning_rate = args['learning_rate']
         self.gradient_clipping = args['gradient_clipping']
         self.model_save_step = args['model_save_step']
@@ -107,7 +114,9 @@ class BPTT:
                 if inputs is not None:
                     inputs = inputs[:, :-1]
 
-                pred, last_z = self.model(data, inputs=inputs, tf_alpha=alpha, return_hidden=True)
+                # loss is computed in the model's transformed data space (see data_transform)
+                pred, last_z = self.model(data, inputs=inputs, tf_alpha=alpha, return_hidden=True, transformed_output=True)
+                target = self.model.transform_data(target)
                 batch_loss = self.compute_loss_excluding_missings(pred, target)
                 epoch_loss += batch_loss.item()
                 batch_loss.backward()
@@ -119,14 +128,18 @@ class BPTT:
             self.model.eval()
             if self.test_data is not None:
                 if self.validation_prewarming > 0:
-                    prewarm_data = self.dataset.data(slice(-self.validation_prewarming-1, -1))
+                    # last p training steps, directly before x0 = test_data[0], so the prewarmed state is aligned with x0
+                    prewarm_data = self.dataset.data[-self.validation_prewarming:]
                     if self.dataset.inputs is not None:
-                        prewarm_inputs = self.dataset.inputs(slice(-self.validation_prewarming-1, -1))
+                        prewarm_inputs = self.dataset.inputs[-self.validation_prewarming:]
+                    else:
+                        prewarm_inputs = None
                 else:
                     prewarm_data, prewarm_inputs = None, None
                 generated = self.model.generate_free_trajectory(self.test_data[0], self.test_data.shape[0], inputs=self.test_inputs,
-                                                                prewarm_data=prewarm_data, prewarm_inputs=prewarm_inputs, prewarm_alpha=alpha)
-                validation_target = self.test_data[1:self.validation_len+1]
+                                                                prewarm_data=prewarm_data, prewarm_inputs=prewarm_inputs, prewarm_alpha=alpha,
+                                                                transformed_output=True)
+                validation_target = self.model.transform_data(self.test_data[1:self.validation_len+1])
                 generated = generated[:len(validation_target)]
                 val_loss = self.compute_loss_excluding_missings(generated, validation_target) 
             else:
@@ -137,7 +150,21 @@ class BPTT:
                 self.annealer.step(val_loss)
                 self.learning_rate = self.optimizer.param_groups[0]['lr']
                                    
+            # vorheriger Code:
+            # epoch_loss /= self.batches_per_epoch
+
+            # neuer Code hier:
+            print("Batches per epoch:", self.batches_per_epoch)
+
+            if self.batches_per_epoch == 0:
+                raise ValueError(
+                    "Keine Trainingsbatches vorhanden. "
+                    "Prüfe Batchgröße, Sequenzlänge, Missing Values und Train-Test-Split."
+                )
+            
             epoch_loss /= self.batches_per_epoch
+            # neuer Code Ende ------------------------------------
+            
             epoch_loss_history.append(epoch_loss)
             val_loss_history.append(val_loss)
             if self.model_save_step=='best' and val_loss == min(val_loss_history):  # Tracking best model

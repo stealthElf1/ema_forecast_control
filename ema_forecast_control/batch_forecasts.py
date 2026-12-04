@@ -228,8 +228,9 @@ def evaluate_model_on_data(model, train_data: tc.Tensor, train_inputs: tc.Tensor
         recognition_matrix = model.get_recognition_model(Gamma=Gamma)
         for p in res.index.get_level_values('prewarm_steps').unique():
             if p > 0:
-                prewarm_data = train_data[-p-1:-1]
-                prewarm_inputs = train_inputs[-p-1:-1] if train_inputs is not None else None
+                # last p training steps, directly before x0 = test_data[0], so the prewarmed state is aligned with x0
+                prewarm_data = train_data[-p:]
+                prewarm_inputs = train_inputs[-p:] if train_inputs is not None else None
             else:
                 prewarm_data = prewarm_inputs = None
             for k in range(trajectory_samples):

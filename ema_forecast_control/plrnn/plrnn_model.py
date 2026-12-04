@@ -7,6 +7,7 @@ import torch as tc
 import torch.nn as nn
 
 from ema_forecast_control.dataset.time_series_dataset import TimeSeriesDataset
+from ema_forecast_control.preprocessing import data_transform
 from ema_forecast_control.utils import training_utils, path_utils
 
 class PLRNN(nn.Module):
@@ -29,7 +30,9 @@ class PLRNN(nn.Module):
                 self.init_parameters()
                 self.init_preprocessing()
                 if dataset is not None:
-                    nanmean = dataset.data.nanmean(axis=0, keepdims=True).nan_to_num(nan=0)
+                    # fit the data transform on the training data only, then compute the mean in transformed space
+                    self.fit_data_transform(dataset.data)
+                    nanmean = self.transform_data(dataset.data).nanmean(axis=0, keepdims=True).nan_to_num(nan=0)
                     self.set_data_mean(nanmean)
 
         elif load_model_path is not None:
@@ -49,6 +52,10 @@ class PLRNN(nn.Module):
             for old_key, new_key in self.old_state_dict_map.items():
                 if old_key in state_dict.keys():
                     state_dict[new_key] = state_dict.pop(old_key)
+            # models trained before data transforms existed: keep the identity transform
+            for key, value in self.state_dict().items():
+                if key.startswith('transform_') and key not in state_dict:
+                    state_dict[key] = value
         self.load_state_dict(state_dict)        
 
     # def to(self, device: str):
@@ -63,13 +70,38 @@ class PLRNN(nn.Module):
 
     def set_data_mean(self, data_mean: tc.Tensor):
         self.data_mean.data = data_mean
+
+    @property
+    def data_transform_method(self) -> str:
+        return self.args.get('data_transform', 'none') or 'none'
+
+    def get_transform_params(self) -> dict:
+        return {'lam': self.transform_lam, 'mean': self.transform_mean, 'std': self.transform_std,
+                'x_min': self.transform_x_min, 'x_max': self.transform_x_max}
+
+    def fit_data_transform(self, data: tc.Tensor):
+        params = data_transform.fit_transform_params(data, self.data_transform_method)
+        for name, value in params.items():
+            getattr(self, f'transform_{name}').data = value.to(self.transform_lam.device)
+
+    def transform_data(self, x: tc.Tensor) -> tc.Tensor:
+        ''' Maps data from the original scale into the space the model is trained in. '''
+        return data_transform.apply_transform(x, self.get_transform_params(), self.data_transform_method)
+
+    def inverse_transform_data(self, x: tc.Tensor) -> tc.Tensor:
+        ''' Maps model outputs back to the original data scale. '''
+        return data_transform.inverse_transform(x, self.get_transform_params(), self.data_transform_method)
     
     def forward(self, X: tc.Tensor, inputs: Optional[tc.Tensor]=None, z0: Optional[tc.Tensor]=None,
-                tf_alpha: float=0.125, initial_alpha: float=1.0, return_hidden=False, **kwargs):
+                tf_alpha: float=0.125, initial_alpha: float=1.0, return_hidden=False,
+                transformed_output: bool=False, **kwargs):
         '''
             X and inputs have shape (batch x time x features)
+            X is on the original data scale. The output is on the original scale too, unless
+            transformed_output=True (then it is in the transformed space, which training uses for the loss).
         '''
         params = self.get_parameters()
+        X = self.transform_data(X)
         if self.args['mean_centering']:
             X = X - self.data_mean.unsqueeze(1)
         if self.args['dim_x_proj'] > 0:
@@ -92,6 +124,8 @@ class PLRNN(nn.Module):
             output = Z[:,:,:self.args['dim_x']]
         if self.args['mean_centering']:
             output = output + self.data_mean.unsqueeze(1)
+        if not transformed_output:
+            output = self.inverse_transform_data(output)
         if return_hidden:
             return output, Z
         else:
@@ -101,9 +135,11 @@ class PLRNN(nn.Module):
     def generate_free_trajectory(self, x0: tc.Tensor, T: int, inputs: Optional[tc.Tensor]=None, z0: Optional[tc.Tensor]=None,
                                  initial_alpha: float=1.0,
                                  prewarm_data: Optional[tc.Tensor]=None, prewarm_inputs: Optional[tc.Tensor]=None, prewarm_alpha: float=0.125,
-                                 return_hidden: bool=False, recognition_matrix: Optional[tc.Tensor]=None, observation_matrix: Optional[tc.Tensor]=None):
+                                 return_hidden: bool=False, recognition_matrix: Optional[tc.Tensor]=None, observation_matrix: Optional[tc.Tensor]=None,
+                                 transformed_output: bool=False):
         '''
             Given an initial x0 and inputs u0 ... u(T-1), predict x1 ... xT freely without teacher forcing.
+            x0 and prewarm_data are on the original data scale; so is the output, unless transformed_output=True.
             x0 has shape (feature)
             inputs, prewarm_data and prewarm_inputs have shape (time x features)
             Make sure that x0 and prewarm_data are disjoint, i.e. x0 is not the last value from prewarm_data!
@@ -120,6 +156,7 @@ class PLRNN(nn.Module):
             z0 = z0.unsqueeze(0)
 
         params = self.get_parameters()
+        x0 = self.transform_data(x0)
         if self.args['mean_centering']:
             x0 = x0 - self.data_mean
         if self.args['dim_x_proj'] > 0:
@@ -153,6 +190,8 @@ class PLRNN(nn.Module):
             output = Z[:,:,:self.args['dim_x']]
         if self.args['mean_centering']:
             output = output + self.data_mean.unsqueeze(1)
+        if not transformed_output:
+            output = self.inverse_transform_data(output)
         output = output.squeeze(0)
         Z = Z.squeeze(0)
         if return_hidden:
@@ -341,6 +380,13 @@ class PLRNN(nn.Module):
 
     def init_preprocessing(self):
         self.data_mean = nn.Parameter(tc.zeros(1, self.args['dim_x']), requires_grad=False)
+        # data transform parameters (identity by default); fitted on the training data, saved with the model
+        dim_x = self.args['dim_x']
+        self.register_buffer('transform_lam', tc.ones(1, dim_x))
+        self.register_buffer('transform_mean', tc.zeros(1, dim_x))
+        self.register_buffer('transform_std', tc.ones(1, dim_x))
+        self.register_buffer('transform_x_min', tc.full((1, dim_x), -float('inf')))
+        self.register_buffer('transform_x_max', tc.full((1, dim_x), float('inf')))
 
     def init_xavier_uniform(self, shape, gain=.1):
         tensor = tc.empty(shape)
