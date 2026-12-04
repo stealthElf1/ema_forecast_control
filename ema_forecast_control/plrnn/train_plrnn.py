@@ -1,4 +1,8 @@
 import argparse
+import random
+from typing import Optional
+
+import numpy as np
 import torch as tc
 
 from ema_forecast_control.utils import training_utils, path_utils, logging_utils, check_args
@@ -13,6 +17,7 @@ def get_parser():
     parser.add_argument('--configuration_name', type=str, default='config1')
     parser.add_argument('--run', type=int, default=None)
     parser.add_argument('--overwrite', type=int, default=1)
+    parser.add_argument('--seed', type=int, default=None)     # base seed; each run uses seed + run. None = not reproducible
 
     # gpu
     parser.add_argument('--use_gpu', type=int, default=0)
@@ -88,10 +93,25 @@ def get_default_args():
     parser = get_parser()
     return {action.dest: action.default for action in parser._actions}
 
+def set_seed(seed: Optional[int], run: Optional[int]) -> Optional[int]:
+    '''
+    Seeds python, numpy and torch, which fixes the initial weights, the batch order and any data dropout.
+    Each run gets seed + run, so the runs of one configuration differ but every run can be repeated exactly.
+    Returns the seed used, or None if no seed was given.
+    '''
+    if seed is None or str(seed) == 'None':
+        return None
+    seed_used = int(seed) + (int(run) if run is not None else 0)
+    random.seed(seed_used)
+    np.random.seed(seed_used)
+    tc.manual_seed(seed_used)
+    return seed_used
+
 def train_plrnn(args: dict) -> str:
 
     args = {**get_default_args(), **args}
     args = check_args.check_args(args)
+    args['seed_used'] = set_seed(args.get('seed'), args.get('run'))
 
     save_path = training_utils.create_model_dir(args['project_name'], args['configuration_name'], args['run'], args['overwrite'])
     log = logging_utils.configure_logging(save_path, args['verbose'])
