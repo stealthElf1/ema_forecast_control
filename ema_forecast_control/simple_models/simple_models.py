@@ -189,7 +189,7 @@ class VAR1(SimpleModel):
     def __init__(self, args: dict):
         super().__init__(args)
         self.params['A'] = tc.zeros((self.args['dim_x'], self.args['dim_x']))
-        self.params['B'] = tc.zeros((self.args['dim_x'], self.args['dim_s']))
+        self.params['B'] = tc.zeros((self.args['dim_x'], self.args['dim_s'] or 0))   # dim_s is None without input features
         self.params['intercept'] = tc.zeros(self.args['dim_x'])
         self.params['mean'] = tc.zeros((1, self.args['dim_x']))
         self.params['lmbda'] = tc.nan

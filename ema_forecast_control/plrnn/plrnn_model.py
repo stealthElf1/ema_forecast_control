@@ -34,6 +34,8 @@ class PLRNN(nn.Module):
                     self.fit_data_transform(dataset.data)
                     nanmean = self.transform_data(dataset.data).nanmean(axis=0, keepdims=True).nan_to_num(nan=0)
                     self.set_data_mean(nanmean)
+                    if self.args.get('param_init', 'uniform') == 'moments':
+                        self.init_from_moments(dataset.data)
 
         elif load_model_path is not None:
             self.init_from_model_path(load_model_path, resume_epoch)
@@ -398,6 +400,55 @@ class PLRNN(nn.Module):
         r = 1 / math.sqrt(shape[-1]) * gain
         nn.init.uniform_(tensor, -r, r)
         return nn.Parameter(tensor, requires_grad=True)
+
+    @tc.no_grad()
+    def init_from_moments(self, data: tc.Tensor, max_abs_a: float=0.95, nonlinear_scale: float=0.1):
+        '''
+        Moment-based initialization from the training data (in the model's transformed, centered space):
+        - B: the leading principal components of the data covariance (orthonormal columns, so pinv(B) = B.T)
+        - A: lag-1 autoregressive coefficient of each observed latent component, clipped to +-max_abs_a
+        - h1: (1 - A) * mean of the latent components, so the linear model starts at the data mean
+        - W1 is scaled by nonlinear_scale, so the model starts close to this linear model
+        Latent states beyond the observed ones keep their random initialization.
+        Only complete rows (and complete consecutive pairs for A) are used.
+        '''
+        X = self.transform_data(data)
+        if self.args['mean_centering']:
+            X = X - self.data_mean
+        complete = ~X.isnan().any(dim=1)
+        Xc = X[complete]
+        if len(Xc) < 3:
+            return
+        params = self.get_parameters()
+
+        if self.args['dim_x_proj'] > 0:
+            k = min(self.args['dim_x_proj'], X.shape[1])
+            Xm = Xc - Xc.mean(dim=0, keepdim=True)
+            eigvals, eigvecs = tc.linalg.eigh(Xm.T @ Xm / len(Xm))
+            B = tc.zeros_like(params['B'])
+            B[:, :k] = eigvecs[:, eigvals.argsort(descending=True)[:k]]
+            params['B'].data = B
+            Z = X @ tc.linalg.pinv(B).T                      # latent projections; NaN rows stay NaN
+            n_obs = self.args['dim_x_proj']
+        else:
+            Z = X
+            n_obs = X.shape[1]
+
+        valid_pair = ~Z[:-1].isnan().any(dim=1) & ~Z[1:].isnan().any(dim=1)
+        if valid_pair.sum() >= 3:
+            z_prev, z_next = Z[:-1][valid_pair], Z[1:][valid_pair]
+            mu = Z[~Z.isnan().any(dim=1)].mean(dim=0)
+            num = ((z_prev - mu) * (z_next - mu)).sum(dim=0)
+            den = ((z_prev - mu) ** 2).sum(dim=0).clamp(min=1e-8)
+            a = (num / den).clamp(-max_abs_a, max_abs_a)
+            params['A'].data[:n_obs] = a
+            if 'h1' in params and params['h1'] is not None:
+                params['h1'].data[:n_obs] = (1 - a) * mu
+            elif 'h' in params and params['h'] is not None:
+                params['h'].data[:n_obs] = (1 - a) * mu
+        for name in ('W1', 'W'):
+            if name in params and params[name] is not None:
+                params[name].data *= nonlinear_scale
 
     def get_recognition_model(self, Gamma: Optional[tc.Tensor]=None, B: Optional[tc.Tensor]=None):
         if B is None:

@@ -59,6 +59,7 @@ def get_parser():
     parser.add_argument('--dim_x_proj', type=int, default=0)    # if >0, an observation model will be learnt
     parser.add_argument('--clip_range', '-clip', type=float, default=10)    
     parser.add_argument('--mean_centering', type=int, default=1)
+    parser.add_argument('--param_init', type=str, choices=['uniform', 'moments'], default='uniform')
     parser.add_argument('--data_transform', type=str, choices=['none', 'zscore', 'yeojohnson', 'yeojohnson_only'], default='none')
 
     # shallow PLRNN args
